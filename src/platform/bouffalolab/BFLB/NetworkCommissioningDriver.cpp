@@ -17,17 +17,63 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <lwip/dhcp6.h>
 #include <lwip/ethip6.h>
+#include <lwip/igmp.h>
+#include <lwip/ip4_addr.h>
+#include <lwip/ip6_addr.h>
 #include <lwip/netif.h>
+#include <lwip/nd6.h>
 #include <lwip/tcpip.h>
-#include <lwip/timeouts.h>
 #include <platform/CHIPDeviceLayer.h>
 #include <platform/bouffalolab/common/NetworkCommissioningDriver.h>
+// Wi-Fi glue merged from wifi_mgmr_portable.c (see the definitions below the
+// includes): the STA netif accessor shared with the SDK Matter examples'
+// backbone/route hooks and the platform managers, plus the SDK scan wrapper.
+// The Wi-Fi backend is selected by the SDK build (CONFIG_FHOST /
+// CONFIG_WL80211, mutually exclusive); both backends ship the manager
+// headers below with the same API and event codes.
+#if defined(CONFIG_FHOST) && defined(CONFIG_WL80211)
+#error "CONFIG_FHOST and CONFIG_WL80211 are mutually exclusive"
+#endif
+
 extern "C" {
 #undef IS_ENABLED
 #include <wifi_mgmr.h>
 #include <wifi_mgmr_ext.h>
-#include <wifi_mgmr_portable.h>
+#include <async_event.h>
+}
+
+extern "C" struct netif * deviceInterface_getNetif(void)
+{
+    // Public lwIP lookup by interface name: the SDK registers the STA as
+    // "wl1" on both Wi-Fi backends. Callers must not hold the TCP/IP core
+    // lock here (this getter takes it, and lwIP core locks do not recurse).
+    LOCK_TCPIP_CORE();
+    struct netif * net_if = netif_find("wl1");
+    UNLOCK_TCPIP_CORE();
+
+    return net_if;
+}
+
+// SDK scan wrapper for the Wi-Fi commissioning scan (file-local).
+static int wifi_start_scan(const uint8_t * ssid, uint32_t length)
+{
+    wifi_mgmr_scan_params_t config;
+
+    memset(&config, 0, sizeof(wifi_mgmr_scan_params_t));
+    if (length && length <= MGMR_SSID_LEN)
+    {
+#if defined(CONFIG_WL80211)
+        config.ssid_length = (uint8_t) length;
+        memcpy(config.ssid_array, ssid, length);
+#else
+        memcpy(config.ssid_array, ssid, length);
+        config.ssid_length = length;
+#endif
+    }
+
+    return wifi_mgmr_sta_scan(&config);
 }
 
 using namespace ::chip;
@@ -55,34 +101,113 @@ auto converter = [](const wifi_mgmr_scan_item_t & raw) -> WiFiScanResponse {
     return item;
 };
 
+// lwIP-side IP notification safety net (kGotIpv6Address / kGotIpAddress
+// ChipDeviceEvents); defined at the bottom of this file, registered below.
+extern "C" void matter_netif_ext_callback(struct netif * nif, netif_nsc_reason_t reason, const netif_ext_callback_args_t * args);
+
+// SDK-async-event -> ChipDeviceEvent adapter; defined at the bottom of this
+// file, subscribed on the EV_WIFI filter during driver init.
+extern "C" void wifi_event_handler(async_input_event_t ev, void * priv);
+
+static netif_ext_callback_t sMatterNetifExtCallback;
+
 CHIP_ERROR BflbWiFiDriver::Init(NetworkStatusChangeCallback * networkStatusChangeCallback)
 {
-    CHIP_ERROR err;
-    size_t ssidLen        = 0;
-    size_t credentialsLen = 0;
-
-    err = PersistedStorage::KeyValueStoreMgr().Get(BflbConfig::kConfigKey_WiFiPassword, mSavedNetwork.credentials,
-                                                   sizeof(mSavedNetwork.credentials), &credentialsLen);
-    SuccessOrExit(err);
-    err = PersistedStorage::KeyValueStoreMgr().Get(BflbConfig::kConfigKey_WiFiSSID, mSavedNetwork.ssid, sizeof(mSavedNetwork.ssid),
-                                                   &ssidLen);
-    SuccessOrExit(err);
-    mSavedNetwork.credentialsLen = credentialsLen;
-    mSavedNetwork.ssidLen        = ssidLen;
-
-    mStagingNetwork        = mSavedNetwork;
     mpScanCallback         = nullptr;
     mpConnectCallback      = nullptr;
     mpStatusChangeCallback = networkStatusChangeCallback;
 
-exit:
-    if (err == CHIP_ERROR_PERSISTED_STORAGE_VALUE_NOT_FOUND)
+    // The platform owns the registration of its own SDK-event adapter: the
+    // EV_WIFI filter feeds wifi_event_handler below. The examples'
+    // matter_wifi.c adds the manager auto-reconnect enabler on the same
+    // filter.
+    async_register_event_filter(EV_WIFI, wifi_event_handler, NULL);
+
+    // The lwIP core is up at this point (SDK SYSINIT). Register the netif
+    // notification so address changes that bypass the SDK async events are
+    // still reported to the Matter event loop.
+    struct netif * staNetif = deviceInterface_getNetif();
+    LOCK_TCPIP_CORE();
+    if (staNetif != nullptr)
     {
-        /** Not commissioned, SSID and Network Password not found. */
+        if (!(staNetif->flags & NETIF_FLAG_IGMP))
+        {
+            // Some SDK backends do not enable IGMP in their netif init hook.
+            staNetif->flags |= NETIF_FLAG_IGMP;
+            const err_t error = igmp_start(staNetif);
+            if (error != ERR_OK)
+            {
+                staNetif->flags &= ~NETIF_FLAG_IGMP;
+                ChipLogError(DeviceLayer, "Failed to start IGMP: %d", error);
+            }
+        }
+
+        staNetif->flags |= NETIF_FLAG_MLD6 | NETIF_FLAG_ETHERNET;
+        staNetif->output_ip6 = ethip6_output;
+
+        bool restartNd6 = false;
+        if (ip6_addr_isany(netif_ip6_addr(staNetif, 0)))
+        {
+            netif_create_ip6_linklocal_address(staNetif, 1);
+            restartNd6 = true;
+        }
+
+        if (!staNetif->ip6_autoconfig_enabled)
+        {
+            netif_set_ip6_autoconfig_enabled(staNetif, 1);
+            restartNd6 = true;
+        }
+
+        if (restartNd6)
+        {
+            const err_t error = dhcp6_enable_stateless(staNetif);
+            if (error != ERR_OK)
+            {
+                ChipLogError(DeviceLayer, "Failed to enable stateless DHCPv6: %d", error);
+            }
+            nd6_restart_netif(staNetif);
+        }
+    }
+    netif_add_ext_callback(&sMatterNetifExtCallback, matter_netif_ext_callback);
+
+    // The station may have completed DHCP/RA before this registration (SDK
+    // SYSINIT with saved credentials): replay the current address state so
+    // the connectivity state machine starts from reality.
+    if (staNetif != NULL)
+    {
+        if (!ip4_addr_isany(netif_ip4_addr(staNetif)) && !ip4_addr_isany(netif_ip4_gw(staNetif)))
+        {
+            ChipDeviceEvent event;
+            memset(&event, 0, sizeof(event));
+            event.Type = DeviceEventType::kGotIpAddress;
+            PlatformMgr().PostEventOrDie(&event);
+        }
+
+        for (int i = 0; i < LWIP_IPV6_NUM_ADDRESSES; i++)
+        {
+            if (!ip6_addr_islinklocal(netif_ip6_addr(staNetif, i)) && ip6_addr_ispreferred(netif_ip6_addr_state(staNetif, i)))
+            {
+                ChipDeviceEvent event;
+                memset(&event, 0, sizeof(event));
+                event.Type = DeviceEventType::kGotIpv6Address;
+                PlatformMgr().PostEventOrDie(&event);
+                break;
+            }
+        }
+    }
+    UNLOCK_TCPIP_CORE();
+
+    // Saved-network storage is a product decision (see
+    // bflb_matter_wifi_saved_network_load in NetworkCommissioningDriver.h).
+    if (bflb_matter_wifi_saved_network_load(mSavedNetwork.ssid, &mSavedNetwork.ssidLen, mSavedNetwork.credentials,
+                                            &mSavedNetwork.credentialsLen) != 0)
+    {
+        /** Not commissioned, SSID and Network Password not available. */
         return CHIP_NO_ERROR;
     }
 
-    return err;
+    mStagingNetwork = mSavedNetwork;
+    return CHIP_NO_ERROR;
 }
 
 void BflbWiFiDriver::Shutdown()
@@ -93,10 +218,21 @@ void BflbWiFiDriver::Shutdown()
 CHIP_ERROR BflbWiFiDriver::CommitConfiguration()
 {
     ChipLogProgress(NetworkProvisioning, "BflbWiFiDriver::CommitConfiguration");
-    ReturnErrorOnFailure(
-        PersistedStorage::KeyValueStoreMgr().Put(BflbConfig::kConfigKey_WiFiSSID, mStagingNetwork.ssid, mStagingNetwork.ssidLen));
-    ReturnErrorOnFailure(PersistedStorage::KeyValueStoreMgr().Put(BflbConfig::kConfigKey_WiFiPassword, mStagingNetwork.credentials,
-                                                                  mStagingNetwork.credentialsLen));
+
+    // Storage backend is a product decision (see the
+    // bflb_matter_wifi_saved_network_* hooks in NetworkCommissioningDriver.h):
+    // committing an empty SSID removes the saved network.
+    if (mStagingNetwork.ssidLen == 0)
+    {
+        VerifyOrReturnError(bflb_matter_wifi_saved_network_delete() == 0, CHIP_ERROR_PERSISTED_STORAGE_FAILED);
+    }
+    else
+    {
+        VerifyOrReturnError(bflb_matter_wifi_saved_network_store(mStagingNetwork.ssid, mStagingNetwork.ssidLen,
+                                                                 mStagingNetwork.credentials, mStagingNetwork.credentialsLen) == 0,
+                            CHIP_ERROR_PERSISTED_STORAGE_FAILED);
+    }
+
     mSavedNetwork = mStagingNetwork;
     return CHIP_NO_ERROR;
 }
@@ -155,26 +291,43 @@ Status BflbWiFiDriver::ReorderNetwork(ByteSpan networkId, uint8_t index, Mutable
 
 CHIP_ERROR BflbWiFiDriver::ConnectWiFiNetwork(const char * ssid, uint8_t ssidLen, const char * key, uint8_t keyLen)
 {
+    // Called both by ConnectNetwork (commissioning) and
+    // ConnectivityManagerImpl::ConnectProvisionedWiFiNetwork
+    // (auto-reconnect): skip the connect request when the station is
+    // already associated with this network, the SDK auto-reconnect owns
+    // such a link and a new attempt would only bounce it.
+    if (IsConnectedTo(ssid, ssidLen))
+    {
+        ChipLogProgress(NetworkProvisioning, "Already connected to SSID, skipping connect");
+        return CHIP_NO_ERROR;
+    }
+
     wifi_mgmr_sta_connect_params_t conn_param = { 0 };
 
     ConnectivityMgrImpl().ChangeWiFiStationState(ConnectivityManager::kWiFiStationState_Connecting);
 
     // Bounds check added to prevent buffer overflow vulnerabilities.
-    VerifyOrReturnError(ssidLen <= sizeof(conn_param.ssid), CHIP_ERROR_BUFFER_TOO_SMALL);
-
-    // Keep old behaviour due to compatibility with SDK
-    strncpy((char *) conn_param.ssid, ssid, ssidLen); // NOLINT(bugprone-unsafe-functions)
-    conn_param.ssid_len = ssidLen;
-
-    if (keyLen)
+#if defined(CONFIG_WL80211)
+    VerifyOrReturnError(ssidLen < sizeof(conn_param.ssid), CHIP_ERROR_BUFFER_TOO_SMALL);
+    VerifyOrReturnError(keyLen < sizeof(conn_param.key), CHIP_ERROR_BUFFER_TOO_SMALL);
+    memcpy(conn_param.ssid, ssid, ssidLen);
+    conn_param.ssid[ssidLen] = '\0';
+    if (keyLen != 0)
     {
-        // Bounds check added to prevent buffer overflow vulnerabilities.
+        memcpy(conn_param.key, key, keyLen);
+        conn_param.key[keyLen] = '\0';
+    }
+#else
+    VerifyOrReturnError(ssidLen <= sizeof(conn_param.ssid), CHIP_ERROR_BUFFER_TOO_SMALL);
+    memcpy(conn_param.ssid, ssid, ssidLen);
+    conn_param.ssid_len = ssidLen;
+    if (keyLen != 0)
+    {
         VerifyOrReturnError(keyLen <= sizeof(conn_param.key), CHIP_ERROR_BUFFER_TOO_SMALL);
-
-        // Keep old behaviour due to compatibility with SDK
-        strncpy((char *) conn_param.key, key, keyLen); // NOLINT(bugprone-unsafe-functions)
+        memcpy(conn_param.key, key, keyLen);
         conn_param.key_len = keyLen;
     }
+#endif
 
     conn_param.freq1         = 0;
     conn_param.freq2         = 0;
@@ -183,8 +336,7 @@ CHIP_ERROR BflbWiFiDriver::ConnectWiFiNetwork(const char * ssid, uint8_t ssidLen
     conn_param.quick_connect = 1;
     conn_param.timeout_ms    = -1;
 
-    wifi_mgmr_sta_connect(&conn_param);
-
+    VerifyOrReturnError(wifi_mgmr_sta_connect(&conn_param) == 0, CHIP_ERROR_INTERNAL);
     return CHIP_NO_ERROR;
 }
 
@@ -212,6 +364,17 @@ void BflbWiFiDriver::ConnectNetwork(ByteSpan networkId, ConnectCallback * callba
     VerifyOrExit(NetworkMatch(mStagingNetwork, networkId), networkingStatus = Status::kNetworkIDNotFound);
     VerifyOrExit(mpConnectCallback == nullptr, networkingStatus = Status::kUnknownError);
     ChipLogProgress(NetworkProvisioning, "BL NetworkCommissioningDelegate: SSID: %s", NullTerminated(networkId).c_str());
+
+    // Skip the connect request when the station is already associated with
+    // this network: the SDK auto-reconnect owns such a link and a new
+    // connect attempt would only bounce it. The callback is resolved here
+    // (ConnectWiFiNetwork cannot: no ConnectCallback flows through it).
+    if (IsConnectedTo(mStagingNetwork.ssid, mStagingNetwork.ssidLen))
+    {
+        ChipLogProgress(NetworkProvisioning, "Already connected to SSID, skipping connect");
+        callback->OnResult(Status::kSuccess, CharSpan(), 0);
+        return;
+    }
 
     err               = ConnectWiFiNetwork(reinterpret_cast<const char *>(mStagingNetwork.ssid), mStagingNetwork.ssidLen,
                                            reinterpret_cast<const char *>(mStagingNetwork.credentials), mStagingNetwork.credentialsLen);
@@ -330,6 +493,18 @@ CHIP_ERROR GetConfiguredNetwork(Network & network)
     return CHIP_ERROR_INTERNAL;
 }
 
+bool BflbWiFiDriver::IsConnectedTo(const char * ssid, uint8_t ssidLen)
+{
+    if (ConnectivityManagerImpl().GetWiFiStationState() != ConnectivityManager::kWiFiStationState_Connected)
+    {
+        return false;
+    }
+
+    Network connectedNetwork;
+    return GetConfiguredNetwork(connectedNetwork) == CHIP_NO_ERROR && connectedNetwork.networkIDLen == ssidLen &&
+        memcmp(connectedNetwork.networkID, ssid, ssidLen) == 0;
+}
+
 void BflbWiFiDriver::OnNetworkStatusChange()
 {
     Network configuredNetwork;
@@ -355,7 +530,11 @@ void BflbWiFiDriver::OnNetworkStatusChange()
 
 CHIP_ERROR BflbWiFiDriver::SetLastDisconnectReason(const ChipDeviceEvent * event)
 {
+#if defined(CONFIG_WL80211)
+    mLastDisconnectedReason = wifi_mgmr_sta_info_reason_code_get();
+#else
     mLastDisconnectedReason = wifi_mgmr_sta_info_status_code_get();
+#endif
 
     return CHIP_NO_ERROR;
 }
@@ -403,31 +582,32 @@ void NetworkEventHandler(const ChipDeviceEvent * event, intptr_t arg)
 
     switch (event->Type)
     {
-    case kWiFiOnInitDone:
-        break;
-    case kWiFiOnScanDone:
+    case DeviceEventType::kWiFiOnScanDone:
         BflbWiFiDriver::GetInstance().OnScanWiFiNetworkDone();
         break;
-    case kWiFiOnConnecting:
+    case DeviceEventType::kWiFiOnConnecting:
         ConnectivityMgrImpl().ChangeWiFiStationState(ConnectivityManager::kWiFiStationState_Connecting);
         ConnectivityMgrImpl().OnConnectivityChanged(deviceInterface_getNetif());
         break;
-    case kWiFiOnConnected:
+    case DeviceEventType::kWiFiOnConnected:
         BflbWiFiDriver::GetInstance().OnNetworkStatusChange();
         break;
-    case kGotIpAddress:
+    case DeviceEventType::kGotIpAddress:
         ConnectivityMgrImpl().ChangeWiFiStationState(ConnectivityManagerImpl::kWiFiStationState_Connected);
         ConnectivityMgrImpl().OnConnectivityChanged(deviceInterface_getNetif());
         break;
-    case kGotIpv6Address:
+    case DeviceEventType::kGotIpv6Address:
         ConnectivityMgrImpl().ChangeWiFiStationState(ConnectivityManagerImpl::kWiFiStationState_Connected);
         ConnectivityMgrImpl().OnConnectivityChanged(deviceInterface_getNetif());
         break;
-    case kWiFiOnDisconnected:
+    case DeviceEventType::kWiFiOnDisconnected:
         if (ConnectivityManager::kWiFiStationState_Connecting == ConnectivityMgrImpl().GetWiFiStationState())
         {
             ConnectivityMgrImpl().ChangeWiFiStationState(ConnectivityManager::kWiFiStationState_Connecting_Failed);
         }
+        break;
+    case DeviceEventType::kPlatformBflbRebootRequest:
+        // Handled by the application layer, which owns the reboot decision.
         break;
     default:
         ChipLogProgress(DeviceLayer, "Undefined network commission event type %x.\r\n", event->Type);
@@ -435,80 +615,33 @@ void NetworkEventHandler(const ChipDeviceEvent * event, intptr_t arg)
     }
 }
 
-extern "C" void wifi_event_handler(async_input_event_t ev, void * priv)
-{
-    ChipDeviceEvent event;
-    uint32_t code = ev->code;
-
-    memset(&event, 0, sizeof(ChipDeviceEvent));
-
-    switch (code)
-    {
-    case CODE_WIFI_ON_INIT_DONE:
-        wifi_mgmr_init();
-        break;
-    case CODE_WIFI_ON_MGMR_DONE:
-        wifi_mgmr_sta_autoconnect_enable();
-        break;
-    case CODE_WIFI_ON_SCAN_DONE:
-        event.Type = kWiFiOnScanDone;
-        PlatformMgr().PostEventOrDie(&event);
-        break;
-    case CODE_WIFI_ON_CONNECTING:
-        event.Type = kWiFiOnConnecting;
-        PlatformMgr().PostEventOrDie(&event);
-        break;
-    case CODE_WIFI_ON_CONNECTED:
-        event.Type = kWiFiOnConnected;
-        PlatformMgr().PostEventOrDie(&event);
-        break;
-    case CODE_WIFI_ON_GOT_IP:
-        event.Type = kGotIpAddress;
-        PlatformMgr().PostEventOrDie(&event);
-        break;
-    case CODE_WIFI_ON_GOT_IP6:
-        event.Type = kGotIpv6Address;
-        PlatformMgr().PostEventOrDie(&event);
-        break;
-    case CODE_WIFI_ON_DISCONNECT:
-        event.Type = kWiFiOnDisconnected;
-        PlatformMgr().PostEventOrDie(&event);
-        break;
-    default: {
-        ChipLogProgress(DeviceLayer, "[APP] [EVT] Unknown code %lu \r\n", code);
-    }
-    }
-}
-
-extern "C" void network_netif_ext_callback(struct netif * nif, netif_nsc_reason_t reason, const netif_ext_callback_args_t * args)
+// Matter notification netif callback: watches IP address changes and
+// posts kGotIpv6Address / kGotIpAddress ChipDeviceEvents. Registered by
+// BflbWiFiDriver::Init.
+extern "C" void matter_netif_ext_callback(struct netif * nif, netif_nsc_reason_t reason,
+                                          const netif_ext_callback_args_t * args)
 {
     ChipDeviceEvent event;
 
     memset(&event, 0, sizeof(ChipDeviceEvent));
-
-    if ((LWIP_NSC_STATUS_CHANGED & reason) && args && !nif->ip6_autoconfig_enabled)
-    {
-        nif->flags |= NETIF_FLAG_ETHERNET | NETIF_FLAG_MLD6;
-        nif->output_ip6 = ethip6_output;
-        netif_create_ip6_linklocal_address(nif, 1);
-        nif->ip6_autoconfig_enabled = 1;
-#if IPV6_TIMER_PRECISE_NEEDED
-        ipv6_timer_switch(1);
-#endif
-    }
 
     if (((LWIP_NSC_IPV6_ADDR_STATE_CHANGED | LWIP_NSC_IPV6_SET) & reason) && args)
     {
-        if (args->ipv6_addr_state_changed.addr_index >= LWIP_IPV6_NUM_ADDRESSES ||
-            ip6_addr_islinklocal(netif_ip6_addr(nif, args->ipv6_addr_state_changed.addr_index)))
+        const uint8_t addrIndex = args->ipv6_addr_state_changed.addr_index;
+        if (addrIndex >= LWIP_IPV6_NUM_ADDRESSES)
         {
             return;
         }
 
-        if (netif_ip6_addr_state(nif, args->ipv6_addr_state_changed.addr_index) != args->ipv6_addr_state_changed.old_state &&
-            ip6_addr_ispreferred(netif_ip6_addr_state(nif, args->ipv6_addr_state_changed.addr_index)))
+        const uint8_t addressState = netif_ip6_addr_state(nif, addrIndex);
+        if (ip6_addr_islinklocal(netif_ip6_addr(nif, addrIndex)))
         {
-            event.Type = kGotIpv6Address;
+            return;
+        }
+
+        if (addressState != args->ipv6_addr_state_changed.old_state && ip6_addr_ispreferred(addressState))
+        {
+            event.Type = DeviceEventType::kGotIpv6Address;
             PlatformMgr().PostEventOrDie(&event);
         }
     }
@@ -517,9 +650,45 @@ extern "C" void network_netif_ext_callback(struct netif * nif, netif_nsc_reason_
     {
         if (!ip4_addr_isany(netif_ip4_addr(nif)) && !ip4_addr_isany(netif_ip4_gw(nif)))
         {
-            event.Type = kGotIpAddress;
+            event.Type = DeviceEventType::kGotIpAddress;
             PlatformMgr().PostEventOrDie(&event);
         }
+    }
+}
+
+extern "C" void wifi_event_handler(async_input_event_t ev, void * priv)
+{
+    // Bridge only the SDK Wi-Fi events Matter consumes into the Matter
+    // event loop; registered on the EV_WIFI filter by BflbWiFiDriver::Init.
+    // IP-address notifications arrive via the lwIP netif callback
+    // (matter_netif_ext_callback, which reflects the actual netif state and
+    // also covers static addressing). Manager auto-reconnect is enabled by
+    // the SDK Matter examples.
+    ChipDeviceEvent event;
+    (void) priv;
+
+    memset(&event, 0, sizeof(ChipDeviceEvent));
+
+    switch (ev->code)
+    {
+    case CODE_WIFI_ON_SCAN_DONE:
+        event.Type = DeviceEventType::kWiFiOnScanDone;
+        PlatformMgr().PostEventOrDie(&event);
+        break;
+    case CODE_WIFI_ON_CONNECTING:
+        event.Type = DeviceEventType::kWiFiOnConnecting;
+        PlatformMgr().PostEventOrDie(&event);
+        break;
+    case CODE_WIFI_ON_CONNECTED:
+        event.Type = DeviceEventType::kWiFiOnConnected;
+        PlatformMgr().PostEventOrDie(&event);
+        break;
+    case CODE_WIFI_ON_DISCONNECT:
+        event.Type = DeviceEventType::kWiFiOnDisconnected;
+        PlatformMgr().PostEventOrDie(&event);
+        break;
+    default:
+        break;
     }
 }
 

@@ -42,12 +42,18 @@ class PlatformManagerImpl final : public PlatformManager, public Internal::Gener
     friend Internal::GenericPlatformManagerImpl_FreeRTOS<PlatformManagerImpl>;
 #endif
 
-protected:
-    void _RunEventLoop(void);
-
 public:
     // ===== Platform-specific members that may be accessed directly by the application.
     System::Clock::Timestamp GetStartTime() { return mStartTime; }
+
+    // Post an event from ISR context. The generic FreeRTOS implementation's
+    // PostEventFromISR is protected; this wrapper exposes the ISR-safe
+    // queue post for platform drivers whose events originate in interrupts
+    // (uses xQueueSendFromISR + portYIELD_FROM_ISR internally).
+    void PostEventFromISR(const ChipDeviceEvent * event, BaseType_t & yieldRequired)
+    {
+        Internal::GenericPlatformManagerImpl_FreeRTOS<PlatformManagerImpl>::PostEventFromISR(event, yieldRequired);
+    }
 
 private:
     // ===== Methods that implement the PlatformManager abstract interface.
@@ -70,7 +76,6 @@ private:
 
     using Internal::GenericPlatformManagerImpl_FreeRTOS<PlatformManagerImpl>::PostEventFromISR;
 
-    CHIP_ERROR PlatformInit(void);
 };
 
 /**
@@ -93,12 +98,6 @@ inline PlatformManager & PlatformMgr(void)
 inline PlatformManagerImpl & PlatformMgrImpl(void)
 {
     return PlatformManagerImpl::sInstance;
-}
-
-inline void PlatformManagerImpl::_RunEventLoop(void)
-{
-    TEMPORARY_RETURN_IGNORED PlatformInit();
-    Internal::GenericPlatformManagerImpl_FreeRTOS<PlatformManagerImpl>::_RunEventLoop();
 }
 
 } // namespace DeviceLayer

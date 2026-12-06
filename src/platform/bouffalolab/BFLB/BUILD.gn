@@ -74,7 +74,7 @@ static_library("BFLB") {
   if (bouffalo_sdk_component_easyflash_enabled) {
     sources += [ "../common/BflbConfig.cpp" ]
   } else {
-    sources += [ "../common/BflbConfig_littlefs.cpp" ]
+    sources += [ "../common/bouffalo_sdk/BflbConfig_littlefs.cpp" ]
   }
 
   deps = [
@@ -94,7 +94,6 @@ static_library("BFLB") {
       "ConfigurationManagerImpl.cpp",
       "ConnectivityManagerImpl.cpp",
       "NetworkCommissioningDriver.cpp",
-      "wifi_mgmr_portable.c",
     ]
 
     deps += [ "${chip_root}/src/lib/dnssd:platform_header" ]
